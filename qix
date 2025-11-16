@@ -452,6 +452,18 @@ Task Management:
   task link <project> <child_id> <parent_id>    Create parent-child link
   task depend <project> <id> <depends_on_id>    Add dependency
 
+Recurring Tasks:
+  task recur <project[/module]> <id> <pattern>    Set task as recurring
+  task unrecur <project[/module]> <id>            Remove recurrence
+  task due [project]                              Show tasks due today
+  task complete <project[/module]> <id>           Complete recurring task
+
+Recurrence Patterns:
+  daily                    Every day
+  weekly:<day>             Every week (monday, tuesday, etc.)
+  monthly:<day>            Every month (1-31)
+  interval:<days>          Every N days
+
 Time Tracking:
   track start <project[/module]> <task_id>  Start time tracking
   track stop                                Stop active tracking
@@ -558,6 +570,22 @@ _qix_completion() {
         [[ -f "$file" ]] && jq -r '.tasks[].id, .modules[].tasks[].id' "$file" 2>/dev/null
     }
 
+    # Get all recurrence patterns
+    _qix_recurrence_patterns() {
+        local patterns="daily"
+        
+        # Add weekly patterns
+        local days="monday tuesday wednesday thursday friday saturday sunday"
+        for day in $days; do
+            patterns="$patterns weekly:$day"
+        done
+        
+        # Add monthly prefix (user will complete the day number)
+        patterns="$patterns monthly:"
+        
+        echo "$patterns"
+    }
+
     # Get sprints for a project
     _qix_sprints() {
         local project="$1"
@@ -586,7 +614,7 @@ _qix_completion() {
                     COMPREPLY=($(compgen -W "create remove list show" -- "$cur"))
                     ;;
                 task)
-                    COMPREPLY=($(compgen -W "create list show update edit remove link depend" -- "$cur"))
+                    COMPREPLY=($(compgen -W "create list show update edit remove link depend due recur unrecur complete" -- "$cur"))
                     ;;
                 track)
                     COMPREPLY=($(compgen -W "start stop status log switch" -- "$cur"))
@@ -626,7 +654,7 @@ _qix_completion() {
                         create|list)
                             COMPREPLY=($(compgen -W "$(_qix_all_paths)" -- "$cur"))
                             ;;
-                        show|update|edit|remove|link|depend)
+                        show|update|edit|remove|link|depend|due|recur|unrecur|complete)
                             COMPREPLY=($(compgen -W "$(_qix_projects)" -- "$cur"))
                             ;;
                     esac
@@ -668,7 +696,7 @@ _qix_completion() {
             case ${words[1]} in
                 task)
                     case ${words[2]} in
-                        show|update|edit|remove|link|depend)
+                        show|update|edit|remove|link|depend|due|recur|unrecur|complete)
                             local project="${words[3]}"
                             COMPREPLY=($(compgen -W "$(_qix_all_tasks "$project")" -- "$cur"))
                             ;;
@@ -705,6 +733,9 @@ _qix_completion() {
                         link|depend)
                             local project="${words[3]}"
                             COMPREPLY=($(compgen -W "$(_qix_all_tasks "$project")" -- "$cur"))
+                            ;;
+                        recur)
+                            COMPREPLY=($(compgen -W "$(_qix_recurrence_patterns)" -- "$cur"))
                             ;;
                     esac
                     ;;
@@ -1791,6 +1822,407 @@ task_depend() {
     json_write_safe "$file" "$result"
     color_echo green "✅ Task $task_id now depends on $depends_on_id"
     color_echo yellow "   ($task_id will be blocked until $depends_on_id is complete)"
+}
+
+# -------------------------------
+# MODULE 6.5: Recurring Tasks (NEW FEATURE)
+# -------------------------------
+
+# Create or update recurring task
+task_recur() {
+    local path="$1"
+    local task_id="$2"
+    local pattern="$3"
+    
+    [[ -z "$path" || -z "$task_id" || -z "$pattern" ]] && {
+        color_echo red "❌ Usage: task recur <project[/module]> <task_id> <pattern>"
+        color_echo yellow ""
+        color_echo yellow "Patterns:"
+        color_echo yellow "  daily                    - Every day"
+        color_echo yellow "  weekly:<day>             - Every week on day (monday, tuesday, etc.)"
+        color_echo yellow "  monthly:<day>            - Every month on day (1-31)"
+        color_echo yellow "  interval:<days>          - Every N days"
+        color_echo yellow ""
+        color_echo yellow "Examples:"
+        color_echo yellow "  qix task recur myproject/ops <task_id> daily"
+        color_echo yellow "  qix task recur myproject/ops <task_id> weekly:thursday"
+        color_echo yellow "  qix task recur myproject/ops <task_id> monthly:15"
+        color_echo yellow "  qix task recur myproject/ops <task_id> interval:3"
+        exit 1
+    }
+    
+    parse_path "$path" || exit 1
+    local project="${PARSED_PATH[project]}"
+    local file="$PROJECTS_DIR/$project.json"
+    [[ ! -f "$file" ]] && { color_echo red "❌ Project '$project' not found"; exit 1; }
+    
+    # Verify task exists
+    local task_json
+    task_json=$(get_task_json "$project" "$task_id")
+    [[ -z "$task_json" ]] && { color_echo red "❌ Task '$task_id' not found"; exit 1; }
+    
+    # Validate and parse pattern
+    local recurrence_type recurrence_value
+    if [[ "$pattern" == "daily" ]]; then
+        recurrence_type="daily"
+        recurrence_value=""
+    elif [[ "$pattern" == weekly:* ]]; then
+        recurrence_type="weekly"
+        recurrence_value="${pattern#weekly:}"
+        # Validate day
+        if [[ ! "$recurrence_value" =~ ^(monday|tuesday|wednesday|thursday|friday|saturday|sunday)$ ]]; then
+            color_echo red "❌ Invalid day. Use: monday, tuesday, wednesday, thursday, friday, saturday, sunday"
+            exit 1
+        fi
+    elif [[ "$pattern" == monthly:* ]]; then
+        recurrence_type="monthly"
+        recurrence_value="${pattern#monthly:}"
+        # Validate day (1-31)
+        if ! [[ "$recurrence_value" =~ ^[0-9]+$ ]] || [[ "$recurrence_value" -lt 1 ]] || [[ "$recurrence_value" -gt 31 ]]; then
+            color_echo red "❌ Invalid day. Use: 1-31"
+            exit 1
+        fi
+    elif [[ "$pattern" == interval:* ]]; then
+        recurrence_type="interval"
+        recurrence_value="${pattern#interval:}"
+        # Validate number
+        if ! [[ "$recurrence_value" =~ ^[0-9]+$ ]] || [[ "$recurrence_value" -lt 1 ]]; then
+            color_echo red "❌ Invalid interval. Use: positive number"
+            exit 1
+        fi
+    else
+        color_echo red "❌ Invalid pattern. Use: daily, weekly:<day>, monthly:<day>, or interval:<days>"
+        exit 1
+    fi
+    
+    # Calculate next occurrence
+    local next_due
+    next_due=$(calculate_next_occurrence "$recurrence_type" "$recurrence_value")
+    
+    # Add recurrence to task
+    local recurrence_json
+    recurrence_json=$(jq -n \
+        --arg type "$recurrence_type" \
+        --arg value "$recurrence_value" \
+        --arg next "$next_due" \
+        '{
+            type: $type,
+            value: $value,
+            next_due: $next,
+            last_completed: null,
+            enabled: true
+        }')
+    
+    # Find location and update
+    local location
+    location=$(find_task_location "$project" "$task_id")
+    
+    local result
+    if [[ "$location" == "project" ]]; then
+        result=$(jq --arg id "$task_id" --argjson rec "$recurrence_json" \
+           '.tasks = (.tasks | map(
+                if .id == $id then
+                    .recurrence = $rec |
+                    .updated_at = (now | todate)
+                else . end
+            ))' "$file")
+    else
+        local mod_name="${location#module:}"
+        result=$(jq --arg m "$mod_name" --arg id "$task_id" --argjson rec "$recurrence_json" \
+           '.modules = (.modules | map(
+                if .name == $m then
+                    .tasks = (.tasks | map(
+                        if .id == $id then
+                            .recurrence = $rec |
+                            .updated_at = (now | todate)
+                        else . end
+                    ))
+                else . end
+            ))' "$file")
+    fi
+    
+    json_write_safe "$file" "$result"
+    
+    local task_title
+    task_title=$(echo "$task_json" | jq -r '.title')
+    color_echo green "✅ Recurring schedule set for task: $task_title"
+    color_echo cyan "   Pattern: $pattern"
+    color_echo yellow "   Next due: $next_due"
+}
+
+# Helper: Calculate next occurrence
+calculate_next_occurrence() {
+    local type="$1"
+    local value="$2"
+    local today
+    today=$(date +%Y-%m-%d)
+    
+    case "$type" in
+        daily)
+            # Tomorrow
+            date -d "$today + 1 day" +%Y-%m-%d 2>/dev/null || date -v+1d -j -f "%Y-%m-%d" "$today" +%Y-%m-%d
+            ;;
+        weekly)
+            # Next occurrence of specified day
+            local target_day="$value"
+            local days_ahead=0
+            local current_day
+            current_day=$(date +%A | tr '[:upper:]' '[:lower:]')
+            
+            # Map days to numbers
+            local -A day_nums=([monday]=1 [tuesday]=2 [wednesday]=3 [thursday]=4 [friday]=5 [saturday]=6 [sunday]=7)
+            local current_num=${day_nums[$current_day]}
+            local target_num=${day_nums[$target_day]}
+            
+            if [[ $target_num -gt $current_num ]]; then
+                days_ahead=$((target_num - current_num))
+            else
+                days_ahead=$((7 - current_num + target_num))
+            fi
+            
+            date -d "$today + $days_ahead days" +%Y-%m-%d 2>/dev/null || date -v+${days_ahead}d -j -f "%Y-%m-%d" "$today" +%Y-%m-%d
+            ;;
+        monthly)
+            # Next occurrence of specified day of month
+            local target_day="$value"
+            local current_day
+            current_day=$(date +%d | sed 's/^0//')
+            
+            if [[ $target_day -gt $current_day ]]; then
+                # This month
+                local current_month
+                current_month=$(date +%Y-%m)
+                echo "${current_month}-$(printf %02d $target_day)"
+            else
+                # Next month
+                date -d "$today + 1 month" +%Y-%m-01 2>/dev/null | xargs -I {} date -d "{} + $((target_day - 1)) days" +%Y-%m-%d || \
+                date -v+1m -j -f "%Y-%m-%d" "$today" +%Y-%m-01 | xargs -I {} date -v+$((target_day - 1))d -j -f "%Y-%m-%d" {} +%Y-%m-%d
+            fi
+            ;;
+        interval)
+            # N days from today
+            date -d "$today + $value days" +%Y-%m-%d 2>/dev/null || date -v+${value}d -j -f "%Y-%m-%d" "$today" +%Y-%m-%d
+            ;;
+    esac
+}
+
+# Remove recurrence from task
+task_unrecur() {
+    local path="$1"
+    local task_id="$2"
+    
+    [[ -z "$path" || -z "$task_id" ]] && {
+        color_echo red "❌ Usage: task unrecur <project[/module]> <task_id>"
+        exit 1
+    }
+    
+    parse_path "$path" || exit 1
+    local project="${PARSED_PATH[project]}"
+    local file="$PROJECTS_DIR/$project.json"
+    [[ ! -f "$file" ]] && { color_echo red "❌ Project '$project' not found"; exit 1; }
+    
+    # Find location and update
+    local location
+    location=$(find_task_location "$project" "$task_id")
+    [[ $? -ne 0 ]] && { color_echo red "❌ Task not found"; exit 1; }
+    
+    local result
+    if [[ "$location" == "project" ]]; then
+        result=$(jq --arg id "$task_id" \
+           '.tasks = (.tasks | map(
+                if .id == $id then
+                    del(.recurrence) |
+                    .updated_at = (now | todate)
+                else . end
+            ))' "$file")
+    else
+        local mod_name="${location#module:}"
+        result=$(jq --arg m "$mod_name" --arg id "$task_id" \
+           '.modules = (.modules | map(
+                if .name == $m then
+                    .tasks = (.tasks | map(
+                        if .id == $id then
+                            del(.recurrence) |
+                            .updated_at = (now | todate)
+                        else . end
+                    ))
+                else . end
+            ))' "$file")
+    fi
+    
+    json_write_safe "$file" "$result"
+    color_echo green "✅ Recurrence removed from task"
+}
+
+# List tasks due today
+task_due() {
+    local filter="${1:-}"
+    local today
+    today=$(date +%Y-%m-%d)
+    
+    color_echo cyan "╔════════════════════════════════════════════════════════════════"
+    color_echo cyan "║ TASKS DUE TODAY: $today"
+    color_echo cyan "╚════════════════════════════════════════════════════════════════"
+    echo ""
+    
+    local found=false
+    
+    for f in "$PROJECTS_DIR"/*.json; do
+        [[ ! -f "$f" ]] && continue
+        local project
+        project=$(basename "$f" .json)
+        
+        # Apply filter if provided
+        if [[ -n "$filter" && "$project" != "$filter" ]]; then
+            continue
+        fi
+        
+        # Check project-level recurring tasks
+        local due_tasks
+        due_tasks=$(jq -c --arg today "$today" \
+            '.tasks[] | select(.recurrence.enabled == true and .recurrence.next_due <= $today)' \
+            "$f" 2>/dev/null)
+        
+        while IFS= read -r task; do
+            [[ -z "$task" ]] && continue
+            found=true
+            
+            local id title rec_type rec_value
+            id=$(echo "$task" | jq -r '.id')
+            title=$(echo "$task" | jq -r '.title')
+            rec_type=$(echo "$task" | jq -r '.recurrence.type')
+            rec_value=$(echo "$task" | jq -r '.recurrence.value // ""')
+            
+            local pattern
+            if [[ "$rec_type" == "daily" ]]; then
+                pattern="📅 Daily"
+            elif [[ "$rec_type" == "weekly" ]]; then
+                pattern="📅 Weekly ($rec_value)"
+            elif [[ "$rec_type" == "monthly" ]]; then
+                pattern="📅 Monthly (day $rec_value)"
+            elif [[ "$rec_type" == "interval" ]]; then
+                pattern="📅 Every $rec_value days"
+            fi
+            
+            color_echo yellow "  🔔 $project: [$id] $title"
+            color_echo cyan "     $pattern"
+        done <<< "$due_tasks"
+        
+        # Check module recurring tasks
+        jq -c --arg today "$today" \
+            '.modules[] as $mod | $mod.tasks[] | select(.recurrence.enabled == true and .recurrence.next_due <= $today) | {module: $mod.name, task: .}' \
+            "$f" 2>/dev/null | while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            found=true
+            
+            local mod_name id title rec_type rec_value
+            mod_name=$(echo "$entry" | jq -r '.module')
+            id=$(echo "$entry" | jq -r '.task.id')
+            title=$(echo "$entry" | jq -r '.task.title')
+            rec_type=$(echo "$entry" | jq -r '.task.recurrence.type')
+            rec_value=$(echo "$entry" | jq -r '.task.recurrence.value // ""')
+            
+            local pattern
+            if [[ "$rec_type" == "daily" ]]; then
+                pattern="📅 Daily"
+            elif [[ "$rec_type" == "weekly" ]]; then
+                pattern="📅 Weekly ($rec_value)"
+            elif [[ "$rec_type" == "monthly" ]]; then
+                pattern="📅 Monthly (day $rec_value)"
+            elif [[ "$rec_type" == "interval" ]]; then
+                pattern="📅 Every $rec_value days"
+            fi
+            
+            color_echo yellow "  🔔 $project/$mod_name: [$id] $title"
+            color_echo cyan "     $pattern"
+        done
+    done
+    
+    if [[ "$found" == false ]]; then
+        color_echo green "✅ No recurring tasks due today!"
+    fi
+}
+
+# Complete a recurring task (marks done and schedules next)
+task_complete_recurring() {
+    local path="$1"
+    local task_id="$2"
+    
+    [[ -z "$path" || -z "$task_id" ]] && {
+        color_echo red "❌ Usage: task complete <project[/module]> <task_id>"
+        exit 1
+    }
+    
+    parse_path "$path" || exit 1
+    local project="${PARSED_PATH[project]}"
+    local file="$PROJECTS_DIR/$project.json"
+    [[ ! -f "$file" ]] && { color_echo red "❌ Project '$project' not found"; exit 1; }
+    
+    # Get task
+    local task_json
+    task_json=$(get_task_json "$project" "$task_id")
+    [[ -z "$task_json" ]] && { color_echo red "❌ Task not found"; exit 1; }
+    
+    # Check if it's recurring
+    local has_recurrence
+    has_recurrence=$(echo "$task_json" | jq 'has("recurrence")')
+    
+    if [[ "$has_recurrence" != "true" ]]; then
+        # Not recurring, just mark as done
+        task_update "$path" "$task_id" "done"
+        return
+    fi
+    
+    # Calculate next occurrence
+    local rec_type rec_value
+    rec_type=$(echo "$task_json" | jq -r '.recurrence.type')
+    rec_value=$(echo "$task_json" | jq -r '.recurrence.value // ""')
+    
+    local next_due
+    next_due=$(calculate_next_occurrence "$rec_type" "$rec_value")
+    
+    local today
+    today=$(date +%Y-%m-%d)
+    
+    # Find location and update
+    local location
+    location=$(find_task_location "$project" "$task_id")
+    
+    local result
+    if [[ "$location" == "project" ]]; then
+        result=$(jq --arg id "$task_id" --arg next "$next_due" --arg today "$today" \
+           '.tasks = (.tasks | map(
+                if .id == $id then
+                    .status = "done" |
+                    .recurrence.last_completed = $today |
+                    .recurrence.next_due = $next |
+                    .updated_at = (now | todate)
+                else . end
+            ))' "$file")
+    else
+        local mod_name="${location#module:}"
+        result=$(jq --arg m "$mod_name" --arg id "$task_id" --arg next "$next_due" --arg today "$today" \
+           '.modules = (.modules | map(
+                if .name == $m then
+                    .tasks = (.tasks | map(
+                        if .id == $id then
+                            .status = "done" |
+                            .recurrence.last_completed = $today |
+                            .recurrence.next_due = $next |
+                            .updated_at = (now | todate)
+                        else . end
+                    ))
+                else . end
+            ))' "$file")
+    fi
+    
+    json_write_safe "$file" "$result"
+    
+    local task_title
+    task_title=$(echo "$task_json" | jq -r '.title')
+    color_echo green "✅ Recurring task completed: $task_title"
+    color_echo cyan "   Completed: $today"
+    color_echo yellow "   Next due: $next_due"
 }
 
 # -------------------------------
@@ -3170,6 +3602,10 @@ main() {
                 remove) task_remove "$@" ;;
                 link) task_link "$@" ;;
                 depend) task_depend "$@" ;;
+                recur) task_recur "$@" ;;
+                unrecur) task_unrecur "$@" ;;
+                due) task_due "$@" ;;
+                complete) task_complete_recurring "$@" ;;
                 *) 
                     color_echo red "❌ Unknown task subcommand: $sub"
                     color_echo yellow "Run 'qix help' for usage"
